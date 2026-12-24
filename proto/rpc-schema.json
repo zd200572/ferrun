@@ -1,0 +1,411 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ferrun.dev/proto/rpc-schema.json",
+  "title": "Ferrun JSON-RPC 2.0 over Unix Domain Socket Protocol",
+  "version": "1.0.0",
+  "transport": {
+    "framing": "ndjson",
+    "delimiter": "\n",
+    "encoding": "utf-8",
+    "max_message_bytes": 4194304,
+    "sockets": {
+      "brain": {
+        "default_path": "~/.ferrun/run/brain.sock",
+        "permissions": "0600",
+        "allowed_methods": [
+          "system.handshake",
+          "tool.propose",
+          "sandbox.exec",
+          "sandbox.diff_exec",
+          "audit.list"
+        ]
+      },
+      "ui": {
+        "default_path": "~/.ferrun/run/ui.sock",
+        "permissions": "0600",
+        "allowed_methods": [
+          "system.handshake",
+          "approval.submit",
+          "snapshot.rollback",
+          "audit.list"
+        ]
+      }
+    }
+  },
+  "error_codes": {
+    "-32001": {
+      "name": "POLICY_DENIED",
+      "description": "Action rejected by deterministic L3 hard-deny rule or out-of-scope path/domain.",
+      "retryable": false
+    },
+    "-32002": {
+      "name": "TOKEN_INVALID",
+      "description": "One-shot capability token is expired, already consumed, or its params SHA-256 hash does not match.",
+      "retryable": false
+    },
+    "-32003": {
+      "name": "SANDBOX_TIMEOUT",
+      "description": "Isolated container exceeded wall-clock timeout or memory/PID limit and was forcibly terminated.",
+      "retryable": true
+    },
+    "-32004": {
+      "name": "SNAPSHOT_FAILED",
+      "description": "Pre-write snapshot failed; write operation was aborted to preserve data integrity.",
+      "retryable": false
+    },
+    "-32005": {
+      "name": "CONSENSUS_DIVERGENCE",
+      "description": "Parallel heterogeneous agents disagreed on tool choice, arguments, or sandbox outputs; escalated to mandatory L2 human review.",
+      "retryable": false
+    },
+    "-32006": {
+      "name": "CONSENSUS_QUORUM_FAILED",
+      "description": "Parallel consensus failed to reach required quorum or heterogeneous model diversity within timeout.",
+      "retryable": true
+    },
+    "-32007": {
+      "name": "SOCKET_PERMISSION_DENIED",
+      "description": "RPC method invoked on an unauthorized Unix socket (e.g., approval.submit attempted on brain.sock).",
+      "retryable": false
+    }
+  },
+  "$defs": {
+    "RiskLevel": {
+      "type": "string",
+      "enum": ["L0", "L1", "L2", "L3"]
+    },
+    "ModelFamily": {
+      "type": "string",
+      "enum": ["open_source", "closed_source"]
+    },
+    "ConsensusMeta": {
+      "type": "object",
+      "description": "Attached when a task runs under multi-agent parallel Consensus Mode.",
+      "required": ["group_id", "agent_id", "model_id", "model_family", "quorum_size"],
+      "properties": {
+        "group_id": { "type": "string", "minLength": 1 },
+        "agent_id": { "type": "string", "minLength": 1 },
+        "model_id": { "type": "string", "minLength": 1 },
+        "model_family": { "$ref": "#/$defs/ModelFamily" },
+        "quorum_size": { "type": "integer", "minimum": 2, "maximum": 5 },
+        "blind_isolated": { "type": "boolean", "const": true }
+      },
+      "additionalProperties": false
+    },
+    "ConsensusStatus": {
+      "type": "string",
+      "enum": ["not_required", "pending_quorum", "verified", "diverged", "quorum_failed"]
+    },
+    "DivergenceEntry": {
+      "type": "object",
+      "required": ["agent_id", "model_id", "model_family", "tool", "params_hash", "args", "reason"],
+      "properties": {
+        "agent_id": { "type": "string" },
+        "model_id": { "type": "string" },
+        "model_family": { "$ref": "#/$defs/ModelFamily" },
+        "tool": { "type": "string" },
+        "params_hash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "args": { "type": "object" },
+        "reason": { "type": "string" },
+        "abstained": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
+    },
+    "JsonRpcRequest": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer"] },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "JsonRpcNotification": {
+      "type": "object",
+      "required": ["jsonrpc", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": { "type": "string" },
+        "params": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "methods": {
+    "system.handshake": {
+      "sockets": ["brain", "ui"],
+      "params": {
+        "type": "object",
+        "required": ["client_name", "protocol_version"],
+        "properties": {
+          "client_name": { "type": "string" },
+          "protocol_version": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["server_name", "protocol_version", "workspace_root", "consensus_enabled", "tools"],
+        "properties": {
+          "server_name": { "const": "ferrun-core" },
+          "protocol_version": { "type": "string" },
+          "workspace_root": { "type": "string" },
+          "consensus_enabled": { "type": "boolean" },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "risk_level", "description"],
+              "properties": {
+                "name": { "type": "string" },
+                "risk_level": { "$ref": "#/$defs/RiskLevel" },
+                "description": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "tool.propose": {
+      "sockets": ["brain"],
+      "params": {
+        "type": "object",
+        "required": ["task_id", "tool", "args", "reason"],
+        "properties": {
+          "task_id": { "type": "string", "minLength": 1 },
+          "tool": { "type": "string", "minLength": 1 },
+          "args": { "type": "object" },
+          "reason": { "type": "string", "minLength": 1 },
+          "force_verify": { "type": "boolean", "default": false },
+          "consensus": { "$ref": "#/$defs/ConsensusMeta" }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["status", "risk_level", "consensus_status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["executed", "waiting_consensus", "needs_approval", "denied"]
+          },
+          "risk_level": { "$ref": "#/$defs/RiskLevel" },
+          "consensus_status": { "$ref": "#/$defs/ConsensusStatus" },
+          "approval_id": { "type": "string" },
+          "params_hash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+          "snapshot_id": { "type": "string" },
+          "output": { "type": ["object", "array", "string", "null"] },
+          "divergence_diff": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/DivergenceEntry" }
+          },
+          "expires_in_sec": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "sandbox.exec": {
+      "sockets": ["brain"],
+      "params": {
+        "type": "object",
+        "required": ["task_id", "language", "code", "readonly_workspace"],
+        "properties": {
+          "task_id": { "type": "string" },
+          "language": { "type": "string", "enum": ["python3", "sh"] },
+          "code": { "type": "string", "minLength": 1 },
+          "readonly_workspace": { "type": "boolean", "default": true },
+          "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 60 }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["exit_code", "stdout", "stderr", "duration_ms"],
+        "properties": {
+          "exit_code": { "type": "integer" },
+          "stdout": { "type": "string" },
+          "stderr": { "type": "string" },
+          "duration_ms": { "type": "integer" },
+          "snapshot_id": { "type": "string" }
+        }
+      }
+    },
+    "sandbox.diff_exec": {
+      "sockets": ["brain"],
+      "description": "Runs candidate scripts from multiple heterogeneous agents in separate offline read-only containers against identical input fixtures and compares outputs deterministically.",
+      "params": {
+        "type": "object",
+        "required": ["task_id", "group_id", "language", "candidates"],
+        "properties": {
+          "task_id": { "type": "string" },
+          "group_id": { "type": "string" },
+          "language": { "type": "string", "enum": ["python3", "sh"] },
+          "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 60 },
+          "candidates": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": ["agent_id", "model_id", "model_family", "code"],
+              "properties": {
+                "agent_id": { "type": "string" },
+                "model_id": { "type": "string" },
+                "model_family": { "$ref": "#/$defs/ModelFamily" },
+                "code": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["outputs_match", "results"],
+        "properties": {
+          "outputs_match": { "type": "boolean" },
+          "stdout_hash": { "type": "string" },
+          "approval_id": { "type": "string" },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["agent_id", "model_id", "exit_code", "stdout", "stderr", "duration_ms"],
+              "properties": {
+                "agent_id": { "type": "string" },
+                "model_id": { "type": "string" },
+                "exit_code": { "type": "integer" },
+                "stdout": { "type": "string" },
+                "stderr": { "type": "string" },
+                "duration_ms": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "approval.submit": {
+      "sockets": ["ui"],
+      "params": {
+        "type": "object",
+        "required": ["approval_id", "decision"],
+        "properties": {
+          "approval_id": { "type": "string", "minLength": 1 },
+          "decision": { "type": "string", "enum": ["approve", "reject"] },
+          "selected_agent_id": {
+            "type": "string",
+            "description": "Required when resolving a CONSENSUS_DIVERGENCE event to pick which agent's proposal to execute."
+          },
+          "reviewer_note": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["approval_id", "status"],
+        "properties": {
+          "approval_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["executed", "rejected"] },
+          "snapshot_id": { "type": "string" },
+          "output": { "type": ["object", "array", "string", "null"] }
+        }
+      }
+    },
+    "snapshot.rollback": {
+      "sockets": ["ui"],
+      "params": {
+        "type": "object",
+        "required": ["snapshot_id"],
+        "properties": {
+          "snapshot_id": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["restored", "snapshot_id", "files_reverted"],
+        "properties": {
+          "restored": { "type": "boolean" },
+          "snapshot_id": { "type": "string" },
+          "files_reverted": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "audit.list": {
+      "sockets": ["brain", "ui"],
+      "params": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "timestamp", "task_id", "tool", "risk_level", "status"],
+              "properties": {
+                "id": { "type": "string" },
+                "timestamp": { "type": "string", "format": "date-time" },
+                "task_id": { "type": "string" },
+                "tool": { "type": "string" },
+                "risk_level": { "$ref": "#/$defs/RiskLevel" },
+                "consensus_status": { "$ref": "#/$defs/ConsensusStatus" },
+                "status": { "type": "string" },
+                "snapshot_id": { "type": ["string", "null"] },
+                "diff_summary": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "notifications": {
+    "task.progress": {
+      "sockets": ["brain", "ui"],
+      "params": {
+        "type": "object",
+        "required": ["task_id", "stage", "message"],
+        "properties": {
+          "task_id": { "type": "string" },
+          "stage": {
+            "type": "string",
+            "enum": ["planning", "consensus_running", "snapshot_creating", "sandbox_running", "waiting_approval", "completed", "failed"]
+          },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "approval.requested": {
+      "sockets": ["ui"],
+      "params": {
+        "type": "object",
+        "required": ["approval_id", "task_id", "risk_level", "consensus_status", "expires_in_sec"],
+        "properties": {
+          "approval_id": { "type": "string" },
+          "task_id": { "type": "string" },
+          "risk_level": { "$ref": "#/$defs/RiskLevel" },
+          "consensus_status": { "$ref": "#/$defs/ConsensusStatus" },
+          "tool": { "type": "string" },
+          "args": { "type": "object" },
+          "reason": { "type": "string" },
+          "divergence_diff": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/DivergenceEntry" }
+          },
+          "expires_in_sec": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

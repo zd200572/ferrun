@@ -1,0 +1,25 @@
+[package]
+name = "ferrun-core"
+version = "0.1.0"
+edition = "2021"
+description = "Ferrun zero-trust Rust security kernel for AI agent execution"
+
+[dependencies]
+async-trait = "0.1"
+bollard = "0.18"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+hmac = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.14"

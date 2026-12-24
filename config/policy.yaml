@@ -1,0 +1,145 @@
+# Ferrun Security Policy Configuration (Wave 0 Contract)
+# Enforced deterministically by ferrun-core (Rust). Never editable by ferrun-brain.
+
+schema_version: "1.0.0"
+
+runtime:
+  app_name: "ferrun"
+  workspace_root: "~/ferrun-workspace"
+  brain_socket: "~/.ferrun/run/brain.sock"
+  ui_socket: "~/.ferrun/run/ui.sock"
+  socket_mode: "0600"
+  audit_db_path: "~/.ferrun/audit/ferrun_audit.sqlite"
+  max_task_steps: 8
+
+# Deterministic Risk Levels (L0-L3)
+policy:
+  default_action: "deny"
+
+  # L3: Hard-denied paths (never readable or writable, even with user approval)
+  deny_paths:
+    - "~/.ssh/**"
+    - "~/.gnupg/**"
+    - "~/.aws/**"
+    - "~/.kube/**"
+    - "~/.ferrun/audit/**"
+    - "~/.ferrun/snapshots/**"
+    - "**/config/policy.yaml"
+    - "**/.env"
+    - "**/.env.*"
+    - "/etc/**"
+    - "/System/**"
+
+  # Allowed workspace boundaries for L0-L2 operations
+  allow_paths:
+    - "~/ferrun-workspace/**"
+
+  # Allowed outbound domains ONLY when a tool explicitly requests L2 network approval
+  allowed_domains: []
+
+  # Tool-to-risk-level static mapping
+  tools:
+    L0_readonly:
+      - "fs.list"
+      - "fs.read"
+      - "fs.stat"
+      - "memory.search"
+      - "sandbox.exec_readonly"
+    L1_reversible_write:
+      - "fs.write"
+      - "fs.rename"
+      - "fs.mkdir"
+      - "ui.render_canvas"
+    L2_high_risk_approval:
+      - "fs.delete"
+      - "fs.batch_overwrite"
+      - "net.http_request"
+      - "sandbox.exec_write"
+      - "skill.promote"
+    L3_hard_deny:
+      - "sys.modify_policy"
+      - "sys.shell_host"
+      - "sys.read_secrets"
+
+  limits:
+    max_delete_files_per_task: 20
+    max_write_bytes_per_file: 10485760 # 10 MB
+
+# One-shot capability token issued by ferrun-core after L2 approval
+capability_token:
+  ttl_seconds: 30
+  single_use: true
+  bind_params_sha256: true
+  hmac_algorithm: "HMAC-SHA256"
+
+# Aerospace-inspired Multi-Agent Parallel Consensus Mode (TMR / Heterogeneous Verification)
+consensus:
+  enabled: true
+  # Trigger automatically on L2 actions, explicit --verify flags, or differential code checks
+  trigger_on_risk_levels:
+    - "L2"
+  allow_manual_verify_flag: true
+
+  # Minimum independent agents required to vote
+  quorum_size: 2
+  max_agents: 3
+  timeout_seconds: 45
+
+  # Enforce heterogeneous models to reduce correlated hallucinations / shared prompt-injection blind spots
+  require_heterogeneous_families: true
+  required_families:
+    - "open_source"
+    - "closed_source"
+
+  # Agents must inspect raw inputs independently without seeing peer drafts
+  blind_isolation: true
+
+  # How ferrun-core handles agreement vs. divergence
+  on_agreement:
+    mark_verified: true
+    # Even when agents agree, L2 actions still require final human confirmation
+    still_require_human_approval_for_L2: true
+
+  on_divergence:
+    # Return -32005 CONSENSUS_DIVERGENCE and force side-by-side human review on ui.sock
+    error_code: -32005
+    escalate_to_L2_human_review: true
+    include_side_by_side_diff: true
+
+  on_quorum_failure:
+    # Fail closed: return -32006 CONSENSUS_QUORUM_FAILED and abort execution
+    error_code: -32006
+    fail_closed: true
+
+  # Dual-sandbox differential testing for code-generation tasks
+  differential_sandbox_testing:
+    enabled: true
+    compare_stdout_sha256: true
+    require_zero_exit_code: true
+
+# Container Sandbox (MVP: Rootless Docker via bollard)
+sandbox:
+  backend: "docker_rootless"
+  default_image: "python:3.12-alpine"
+  network_mode: "none"
+  read_only_rootfs: true
+  drop_all_capabilities: true
+  no_new_privileges: true
+  user: "65534:65534"
+  tmpfs_mount: "/tmp:rw,noexec,nosuid,size=256m"
+  resources:
+    cpus: 1.0
+    memory_mb: 512
+    pids_limit: 64
+    timeout_seconds: 30
+  auto_remove_container: true
+
+# Pre-write Snapshot & One-Click Rollback
+snapshot:
+  backend: "git_shadow" # Upgrade path: "btrfs" in Phase 3 standalone Linux image
+  git_shadow_dir: "~/.ferrun/snapshots/workspace.git"
+  require_before_L1_and_L2: true
+  abort_write_on_snapshot_error: true
+  max_tracked_file_mb: 20
+  large_file_backup_dir: "~/.ferrun/snapshots/large_files"
+  retention_days: 7
