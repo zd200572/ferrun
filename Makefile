@@ -1,4 +1,10 @@
-.PHONY: check test-rust test-py test-ui test-e2e worktrees clean-worktrees
+.PHONY: demo demo-auto check test-rust test-py test-ui test-e2e worktrees clean-worktrees
+
+demo:
+	python3 scripts/demo_60s.py
+
+demo-auto:
+	python3 scripts/demo_60s.py --auto
 
 check:
 	cd core-rust && cargo check

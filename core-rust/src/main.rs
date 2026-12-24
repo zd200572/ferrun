@@ -16,9 +16,10 @@ use std::sync::Arc;
 use audit::AuditLogger;
 use policy::{PolicyConfig, PolicyEngine};
 use rpc::{RpcCore, SocketRole};
-use sandbox::docker::{DockerSandboxRunner, DockerSandboxSettings};
+use sandbox::docker::DockerSandboxSettings;
+use sandbox::OptionalDockerSandbox;
 use snapshot::git_shadow::{GitShadowConfig, GitShadowSnapshotManager};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[tokio::main]
@@ -39,16 +40,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audit = Arc::new(AuditLogger::open(&audit_path)?);
 
     let workspace_root = engine.workspace_root();
-    let sandbox = Arc::new(DockerSandboxRunner::connect_local(DockerSandboxSettings {
-        default_image: config.sandbox.default_image.clone(),
-        workspace_root: workspace_root.clone(),
-        cpus: config.sandbox.resources.cpus,
-        memory_mb: config.sandbox.resources.memory_mb,
-        pids_limit: config.sandbox.resources.pids_limit,
-        default_timeout_sec: config.sandbox.resources.timeout_seconds,
-        user: config.sandbox.user.clone(),
-        tmpfs_mount: config.sandbox.tmpfs_mount.clone(),
-    })?);
+    let sandbox = Arc::new(OptionalDockerSandbox::connect_or_fallback(
+        DockerSandboxSettings {
+            default_image: config.sandbox.default_image.clone(),
+            workspace_root: workspace_root.clone(),
+            cpus: config.sandbox.resources.cpus,
+            memory_mb: config.sandbox.resources.memory_mb,
+            pids_limit: config.sandbox.resources.pids_limit,
+            default_timeout_sec: config.sandbox.resources.timeout_seconds,
+            user: config.sandbox.user.clone(),
+            tmpfs_mount: config.sandbox.tmpfs_mount.clone(),
+        },
+    ));
+    if let OptionalDockerSandbox::Unavailable(ref reason) = *sandbox {
+        warn!(
+            "Docker daemon unavailable ({reason}); running with policy gate, consensus arbiter, and Git-Shadow snapshots only"
+        );
+    }
 
     let snapshot = Arc::new(GitShadowSnapshotManager::new(GitShadowConfig {
         workspace_root: PathBuf::from(&workspace_root),

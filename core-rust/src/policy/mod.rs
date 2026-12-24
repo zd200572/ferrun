@@ -111,6 +111,7 @@ pub struct SandboxResources {
 pub struct SnapshotConfig {
     pub backend: String,
     pub git_shadow_dir: String,
+    #[serde(rename = "require_before_L1_and_L2")]
     pub require_before_l1_and_l2: bool,
     pub abort_write_on_snapshot_error: bool,
     pub max_tracked_file_mb: u64,
