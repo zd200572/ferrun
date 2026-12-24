@@ -1,14 +1,18 @@
-.PHONY: check test-rust test-py test-e2e worktrees clean-worktrees
+.PHONY: check test-rust test-py test-ui test-e2e worktrees clean-worktrees
 
 check:
 	cd core-rust && cargo check
 	cd brain-python && uv run ruff check src || true
+	cd ui-cli && uv run ruff check src || true
 
 test-rust:
 	cd core-rust && cargo clippy -- -D warnings && cargo test
 
 test-py:
 	cd brain-python && uv run ruff check src && uv run pytest
+
+test-ui:
+	cd ui-cli && uv run ruff check src && uv run pytest
 
 test-e2e:
 	uv run pytest tests/e2e

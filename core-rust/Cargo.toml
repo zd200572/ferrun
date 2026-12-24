@@ -8,6 +8,7 @@ description = "Ferrun zero-trust Rust security kernel for AI agent execution"
 async-trait = "0.1"
 bollard = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }

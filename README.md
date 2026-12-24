@@ -1,6 +1,6 @@
 # Ferrun
 
-Zero-trust AI OS kernel and agentic workspace built with a deterministic **Rust security base (`ferrun-core`)** and a zero-privilege **Python orchestration brain (`ferrun-brain`)**.
+Zero-trust AI OS kernel and agentic workspace built with a deterministic **Rust security base (`ferrun-core`)**, a zero-privilege **Python orchestration brain (`ferrun-brain` with LiteLLM + PydanticAI)**, and an interactive **Textual approval CLI (`ui-cli`)**.
 
 ## Quick Start for Multi-Agent Development (Wave 0 -> Wave 1)
 
@@ -19,5 +19,6 @@ Zero-trust AI OS kernel and agentic workspace built with a deterministic **Rust 
 - `proto/rpc-schema.json`: NDJSON JSON-RPC 2.0 contract (`brain.sock` vs `ui.sock`, Consensus Mode, `-32001`..-`32007`).
 - `config/policy.yaml`: Deterministic L0-L3 security policy, heterogeneous consensus config, Docker sandbox, and Git-Shadow snapshot rules.
 - `core-rust/`: Rust security daemon (`SandboxRunner` and `SnapshotManager` traits defined in `src/lib.rs`).
-- `brain-python/`: Zero-privilege Python AI planner and heterogeneous model router.
-- `ui-cli/` & `tests/e2e/`: Human approval terminal and 8 end-to-end security test cases.
+- `brain-python/`: Zero-privilege Python AI planner powered by `litellm` and `pydantic-ai`.
+- `ui-cli/`: Interactive `textual` human-approval & side-by-side divergence review terminal.
+- `tests/e2e/`: 8 end-to-end security & consensus test cases.
