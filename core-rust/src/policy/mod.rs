@@ -3,10 +3,10 @@
 pub mod consensus;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ferrun_core::{FerrunError, ModelFamily, RiskLevel};
+use crate::{FerrunError, ModelFamily, RiskLevel};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct PolicyConfig {
     pub schema_version: String,
@@ -25,6 +26,7 @@ pub struct PolicyConfig {
     pub snapshot: SnapshotConfig,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct RuntimeConfig {
     pub app_name: String,
@@ -64,6 +66,7 @@ pub struct PolicyLimits {
     pub max_write_bytes_per_file: usize,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct CapabilityTokenConfig {
     pub ttl_seconds: u64,
@@ -85,6 +88,7 @@ pub struct ConsensusConfig {
     pub blind_isolation: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct SandboxConfig {
     pub backend: String,
@@ -107,6 +111,7 @@ pub struct SandboxResources {
     pub timeout_seconds: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct SnapshotConfig {
     pub backend: String,
@@ -155,17 +160,65 @@ impl PolicyEngine {
     }
 
     pub fn expand_tilde(&self, input: &str) -> String {
-        if let Some(rest) = input.strip_prefix("~/") {
-            format!("{}/{}", self.home_dir.trim_end_matches('/'), rest)
+        let base = self.home_dir.trim_end_matches(['/', '\\']);
+        if let Some(rest) = input
+            .strip_prefix("~/")
+            .or_else(|| input.strip_prefix("~\\"))
+        {
+            format!("{base}/{rest}")
         } else if input == "~" {
-            self.home_dir.clone()
+            base.to_string()
         } else {
             input.to_string()
         }
     }
 
     pub fn workspace_root(&self) -> String {
-        self.expand_tilde(&self.config.runtime.workspace_root)
+        let expanded = self.expand_tilde(&self.config.runtime.workspace_root);
+        canonicalize_best_effort(Path::new(&expanded))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Resolves, canonicalizes, and validates a workspace path against L3 `deny_paths`
+    /// and `allow_paths` (blocking `..` traversal, symlink escapes, and case/slash tricks).
+    pub fn resolve_safe_path(&self, raw_path: &str) -> Result<PathBuf, FerrunError> {
+        if raw_path.trim().is_empty() {
+            return Err(FerrunError::PolicyDenied("empty path is not allowed".into()));
+        }
+        if has_parent_dir_component(raw_path) {
+            return Err(FerrunError::PolicyDenied(format!(
+                "path '{raw_path}' contains parent directory traversal ('..')"
+            )));
+        }
+
+        let expanded = self.expand_tilde(raw_path);
+        let raw_pb = PathBuf::from(&expanded);
+
+        // Reject dangling symlinks up front so they cannot be used to confuse path checks.
+        if let Ok(meta) = std::fs::symlink_metadata(&raw_pb) {
+            if meta.file_type().is_symlink() && std::fs::canonicalize(&raw_pb).is_err() {
+                return Err(FerrunError::PolicyDenied(format!(
+                    "path '{raw_path}' is a dangling symlink"
+                )));
+            }
+        }
+
+        let resolved = canonicalize_best_effort(&raw_pb);
+        let resolved_str = normalize_path(&resolved.to_string_lossy());
+
+        if self.is_denied_path(&resolved_str, raw_path) {
+            return Err(FerrunError::PolicyDenied(format!(
+                "path '{raw_path}' matches L3 hard-deny rule"
+            )));
+        }
+        if !self.is_allowed_path(&resolved_str) {
+            return Err(FerrunError::PolicyDenied(format!(
+                "path '{raw_path}' is outside allowed workspace boundaries"
+            )));
+        }
+
+        Ok(resolved)
     }
 
     pub fn list_tools(&self) -> Vec<ToolDescriptor> {
@@ -222,17 +275,28 @@ impl PolicyEngine {
 
         // Check all path-like arguments against deny_paths and allow_paths.
         let paths = extract_paths(args);
+        if tool.starts_with("fs.") && paths.is_empty() && tool != "fs.list" {
+            return Err(FerrunError::PolicyDenied(format!(
+                "tool '{tool}' requires at least one validated path argument"
+            )));
+        }
         for raw_path in &paths {
-            let expanded = normalize_path(&self.expand_tilde(raw_path));
-            if self.is_denied_path(&expanded, raw_path) {
-                return Err(FerrunError::PolicyDenied(format!(
-                    "path '{raw_path}' matches L3 hard-deny rule"
-                )));
-            }
-            if tool.starts_with("fs.") && !self.is_allowed_path(&expanded) {
-                return Err(FerrunError::PolicyDenied(format!(
-                    "path '{raw_path}' is outside allowed workspace boundaries"
-                )));
+            if tool.starts_with("fs.") {
+                let _ = self.resolve_safe_path(raw_path)?;
+            } else {
+                if has_parent_dir_component(raw_path) {
+                    return Err(FerrunError::PolicyDenied(format!(
+                        "path '{raw_path}' contains parent directory traversal ('..')"
+                    )));
+                }
+                let expanded = self.expand_tilde(raw_path);
+                let resolved = canonicalize_best_effort(Path::new(&expanded));
+                let resolved_str = normalize_path(&resolved.to_string_lossy());
+                if self.is_denied_path(&resolved_str, raw_path) {
+                    return Err(FerrunError::PolicyDenied(format!(
+                        "path '{raw_path}' matches L3 hard-deny rule"
+                    )));
+                }
             }
         }
 
@@ -295,23 +359,40 @@ impl PolicyEngine {
         force_verify && self.config.consensus.allow_manual_verify_flag
     }
 
-    fn is_denied_path(&self, expanded: &str, raw: &str) -> bool {
-        if raw.contains("..") || expanded.contains("/../") {
+    fn expand_pattern(&self, pat: &str) -> String {
+        let expanded = self.expand_tilde(pat);
+        if let Some(prefix) = expanded.strip_suffix("/**") {
+            let canon = canonicalize_best_effort(Path::new(prefix));
+            format!("{}/**", normalize_path(&canon.to_string_lossy()))
+        } else if expanded.starts_with("**/") {
+            normalize_path(&expanded)
+        } else {
+            let canon = canonicalize_best_effort(Path::new(&expanded));
+            normalize_path(&canon.to_string_lossy())
+        }
+    }
+
+    fn is_denied_path(&self, resolved: &str, raw: &str) -> bool {
+        if has_parent_dir_component(raw) || has_parent_dir_component(resolved) {
             return true;
         }
         for pat in &self.config.policy.deny_paths {
-            let expanded_pat = normalize_path(&self.expand_tilde(pat));
-            if glob_match(&expanded_pat, expanded) || glob_match(pat, raw) {
+            let expanded_pat = self.expand_pattern(pat);
+            // Case-insensitive deny checks prevent .ENV / Policy.yaml bypasses across OSes.
+            if glob_match_opts(&expanded_pat, resolved, true)
+                || glob_match_opts(pat, raw, true)
+            {
                 return true;
             }
         }
         false
     }
 
-    fn is_allowed_path(&self, expanded: &str) -> bool {
+    fn is_allowed_path(&self, resolved: &str) -> bool {
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
         for pat in &self.config.policy.allow_paths {
-            let expanded_pat = normalize_path(&self.expand_tilde(pat));
-            if glob_match(&expanded_pat, expanded) {
+            let expanded_pat = self.expand_pattern(pat);
+            if glob_match_opts(&expanded_pat, resolved, case_insensitive) {
                 return true;
             }
         }
@@ -362,6 +443,13 @@ fn extract_paths(args: &Value) -> Vec<String> {
                 }
             }
         }
+        if let Some(arr) = obj.get("files").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.get("path").and_then(Value::as_str) {
+                    out.push(s.to_string());
+                }
+            }
+        }
     }
     out
 }
@@ -370,8 +458,11 @@ fn extract_domain(url: &str) -> Option<String> {
     let stripped = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let host_port = stripped.split('/').next()?;
-    let host = host_port.split(':').next()?;
+    let authority = stripped.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?;
     if host.is_empty() {
         None
     } else {
@@ -379,28 +470,120 @@ fn extract_domain(url: &str) -> Option<String> {
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/")
+fn has_parent_dir_component(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    Path::new(&norm)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// Simple glob matcher supporting `**` (any path segments) and `*` (single segment).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p_norm = normalize_path(pattern);
-    let t_norm = normalize_path(text);
-    if let Some(prefix) = p_norm.strip_suffix("/**") {
-        return t_norm == prefix || t_norm.starts_with(&format!("{prefix}/"));
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
     }
-    if let Some(suffix) = p_norm.strip_prefix("**/") {
-        if let Some(prefix_part) = suffix.strip_suffix(".*") {
-            return t_norm
-                .rsplit('/')
-                .next()
-                .map(|f| f.starts_with(&format!("{prefix_part}.")))
-                .unwrap_or(false);
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
         }
-        return t_norm == suffix || t_norm.ends_with(&format!("/{suffix}"));
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = strip_verbatim_prefix(canon_parent);
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        cur = parent;
     }
-    p_norm == t_norm
+    strip_verbatim_prefix(path.to_path_buf())
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if s.len() > 1 {
+        s = s.trim_end_matches('/').to_string();
+    }
+    s
+}
+
+/// Segment-aware glob matcher supporting `**`, `*`, and `?`.
+#[allow(dead_code)]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_opts(pattern, text, false)
+}
+
+fn glob_match_opts(pattern: &str, text: &str, case_insensitive: bool) -> bool {
+    let p_norm = if case_insensitive {
+        normalize_path(pattern).to_ascii_lowercase()
+    } else {
+        normalize_path(pattern)
+    };
+    let t_norm = if case_insensitive {
+        normalize_path(text).to_ascii_lowercase()
+    } else {
+        normalize_path(text)
+    };
+    let p_segs: Vec<&str> = p_norm.split('/').collect();
+    let t_segs: Vec<&str> = t_norm.split('/').collect();
+    match_segments(&p_segs, &t_segs)
+}
+
+fn match_segments(p_segs: &[&str], t_segs: &[&str]) -> bool {
+    match (p_segs.first(), t_segs.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            match_segments(&p_segs[1..], t_segs)
+                || (!t_segs.is_empty() && match_segments(p_segs, &t_segs[1..]))
+        }
+        (Some(p), Some(t)) => {
+            match_wildcard(p, t) && match_segments(&p_segs[1..], &t_segs[1..])
+        }
+        _ => false,
+    }
+}
+
+fn match_wildcard(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +617,10 @@ impl CapabilityTokenStore {
     }
 
     pub fn issue(&mut self, approval_id: &str, tool: &str, args: &Value) -> CapabilityToken {
+        // Reclaim expired or already-consumed tokens to avoid unbounded memory growth.
+        self.tokens
+            .retain(|_, t| t.issued_at.elapsed() <= t.ttl && !t.consumed);
+
         let params_hash = compute_params_hash(tool, args);
         let token_id = format!("tok-{}", uuid::Uuid::new_v4());
         let signature = self.sign(&token_id, approval_id, &params_hash);
@@ -481,8 +668,16 @@ impl CapabilityTokenStore {
             ));
         }
 
-        let expected_sig = compute_hmac(&self.secret, &tok.token_id, &tok.approval_id, &tok.params_hash);
-        if tok.signature != expected_sig {
+        let sig_bytes = hex::decode(&tok.signature).map_err(|_| {
+            FerrunError::TokenInvalid("malformed HMAC signature encoding".to_string())
+        })?;
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts any key size");
+        mac.update(tok.token_id.as_bytes());
+        mac.update(b":");
+        mac.update(tok.approval_id.as_bytes());
+        mac.update(b":");
+        mac.update(tok.params_hash.as_bytes());
+        if mac.verify_slice(&sig_bytes).is_err() {
             return Err(FerrunError::TokenInvalid(
                 "HMAC signature verification failed".to_string(),
             ));
@@ -560,6 +755,52 @@ mod tests {
             .evaluate("fs.read", &json!({"path": "/tmp/outside.txt"}))
             .unwrap_err();
         assert_eq!(out_of_scope.rpc_code(), -32001);
+    }
+
+    #[test]
+    fn test_case_slash_double_dot_and_glob_hardening() {
+        let engine = PolicyEngine::new(sample_policy());
+
+        // Case-insensitive & trailing-slash bypass attempts on .env must be blocked.
+        assert_eq!(
+            engine
+                .evaluate("fs.read", &json!({"path": "~/ferrun-workspace/.ENV"}))
+                .unwrap_err()
+                .rpc_code(),
+            -32001
+        );
+        assert_eq!(
+            engine
+                .evaluate("fs.read", &json!({"path": "~/ferrun-workspace/.env/"}))
+                .unwrap_err()
+                .rpc_code(),
+            -32001
+        );
+
+        // Parent traversal must be blocked, while legitimate filenames containing ".." pass.
+        assert_eq!(
+            engine
+                .evaluate("fs.read", &json!({"path": "~/ferrun-workspace/../.ssh/id_rsa"}))
+                .unwrap_err()
+                .rpc_code(),
+            -32001
+        );
+        assert_eq!(
+            engine
+                .evaluate("fs.read", &json!({"path": "~/ferrun-workspace/v1..v2.txt"}))
+                .unwrap(),
+            RiskLevel::L0
+        );
+
+        // Missing path on non-list fs tools must be rejected.
+        assert_eq!(
+            engine.evaluate("fs.read", &json!({})).unwrap_err().rpc_code(),
+            -32001
+        );
+
+        // Wildcard glob checks
+        assert!(glob_match("**/*.key", "/a/b/server.key"));
+        assert!(!glob_match("/ws/**", "/ws-evil/file.txt"));
     }
 
     #[test]

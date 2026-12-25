@@ -7,6 +7,7 @@
 //!   `audit.list` (plus receives `approval.requested` push notifications)
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,11 +43,18 @@ impl SocketRole {
                     | "tool.propose"
                     | "sandbox.exec"
                     | "sandbox.diff_exec"
+                    | "snapshot.list"
+                    | "snapshot.diff"
                     | "audit.list"
             ),
             Self::Ui => matches!(
                 method,
-                "system.handshake" | "approval.submit" | "snapshot.rollback" | "audit.list"
+                "system.handshake"
+                    | "approval.submit"
+                    | "snapshot.list"
+                    | "snapshot.diff"
+                    | "snapshot.rollback"
+                    | "audit.list"
             ),
         }
     }
@@ -245,6 +253,8 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
             "sandbox.exec" => self.handle_sandbox_exec(req.id, req.params).await,
             "sandbox.diff_exec" => self.handle_sandbox_diff_exec(req.id, req.params).await,
             "approval.submit" => self.handle_approval_submit(req.id, req.params).await,
+            "snapshot.list" => self.handle_snapshot_list(req.id, req.params).await,
+            "snapshot.diff" => self.handle_snapshot_diff(req.id, req.params).await,
             "snapshot.rollback" => self.handle_snapshot_rollback(req.id, req.params).await,
             "audit.list" => self.handle_audit_list(req.id, req.params),
             other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}"), None),
@@ -598,36 +608,36 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
                     .get("path")
                     .and_then(Value::as_str)
                     .unwrap_or(&self.policy.config().runtime.workspace_root);
-                let expanded = self.policy.expand_tilde(raw);
+                let safe_path = self.policy.resolve_safe_path(raw)?;
                 let mut entries = Vec::new();
-                if let Ok(rd) = std::fs::read_dir(&expanded) {
+                if let Ok(rd) = std::fs::read_dir(&safe_path) {
                     for entry in rd.flatten() {
                         entries.push(entry.file_name().to_string_lossy().to_string());
                     }
                 }
                 entries.sort();
-                Ok(json!({ "path": expanded, "entries": entries }))
+                Ok(json!({ "path": safe_path.to_string_lossy(), "entries": entries }))
             }
             "fs.read" => {
                 let raw = args
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| FerrunError::Internal("missing path".into()))?;
-                let expanded = self.policy.expand_tilde(raw);
-                let content = std::fs::read_to_string(&expanded)
+                let safe_path = self.policy.resolve_safe_path(raw)?;
+                let content = std::fs::read_to_string(&safe_path)
                     .map_err(|e| FerrunError::Internal(format!("fs.read failed: {e}")))?;
-                Ok(json!({ "path": expanded, "content": content }))
+                Ok(json!({ "path": safe_path.to_string_lossy(), "content": content }))
             }
             "fs.stat" => {
                 let raw = args
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| FerrunError::Internal("missing path".into()))?;
-                let expanded = self.policy.expand_tilde(raw);
-                let meta = std::fs::metadata(&expanded)
+                let safe_path = self.policy.resolve_safe_path(raw)?;
+                let meta = std::fs::metadata(&safe_path)
                     .map_err(|e| FerrunError::Internal(format!("fs.stat failed: {e}")))?;
                 Ok(json!({
-                    "path": expanded,
+                    "path": safe_path.to_string_lossy(),
                     "is_dir": meta.is_dir(),
                     "len": meta.len(),
                 }))
@@ -641,14 +651,14 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| FerrunError::Internal("missing content".into()))?;
-                let expanded = self.policy.expand_tilde(raw);
-                if let Some(parent) = Path::new(&expanded).parent() {
+                let safe_path = self.policy.resolve_safe_path(raw)?;
+                if let Some(parent) = safe_path.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| FerrunError::Internal(format!("mkdir failed: {e}")))?;
                 }
-                std::fs::write(&expanded, content)
+                std::fs::write(&safe_path, content)
                     .map_err(|e| FerrunError::Internal(format!("fs.write failed: {e}")))?;
-                Ok(json!({ "path": expanded, "bytes_written": content.len() }))
+                Ok(json!({ "path": safe_path.to_string_lossy(), "bytes_written": content.len() }))
             }
             "fs.rename" => {
                 let from = args
@@ -659,21 +669,21 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
                     .get("to")
                     .and_then(Value::as_str)
                     .ok_or_else(|| FerrunError::Internal("missing to".into()))?;
-                let from_exp = self.policy.expand_tilde(from);
-                let to_exp = self.policy.expand_tilde(to);
-                std::fs::rename(&from_exp, &to_exp)
+                let from_safe = self.policy.resolve_safe_path(from)?;
+                let to_safe = self.policy.resolve_safe_path(to)?;
+                std::fs::rename(&from_safe, &to_safe)
                     .map_err(|e| FerrunError::Internal(format!("fs.rename failed: {e}")))?;
-                Ok(json!({ "from": from_exp, "to": to_exp }))
+                Ok(json!({ "from": from_safe.to_string_lossy(), "to": to_safe.to_string_lossy() }))
             }
             "fs.mkdir" => {
                 let raw = args
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| FerrunError::Internal("missing path".into()))?;
-                let expanded = self.policy.expand_tilde(raw);
-                std::fs::create_dir_all(&expanded)
+                let safe_path = self.policy.resolve_safe_path(raw)?;
+                std::fs::create_dir_all(&safe_path)
                     .map_err(|e| FerrunError::Internal(format!("fs.mkdir failed: {e}")))?;
-                Ok(json!({ "path": expanded }))
+                Ok(json!({ "path": safe_path.to_string_lossy() }))
             }
             "fs.delete" => {
                 let paths = args
@@ -683,12 +693,12 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
                 let mut deleted = Vec::new();
                 for p in paths {
                     if let Some(raw) = p.as_str() {
-                        let expanded = self.policy.expand_tilde(raw);
-                        if Path::new(&expanded).exists() {
-                            std::fs::remove_file(&expanded)
+                        let safe_path = self.policy.resolve_safe_path(raw)?;
+                        if safe_path.exists() {
+                            std::fs::remove_file(&safe_path)
                                 .map_err(|e| FerrunError::Internal(format!("fs.delete failed: {e}")))?;
                         }
-                        deleted.push(expanded);
+                        deleted.push(safe_path.to_string_lossy().to_string());
                     }
                 }
                 Ok(json!({ "deleted": deleted }))
@@ -906,6 +916,29 @@ impl<S: SandboxRunner + 'static, M: SnapshotManager + 'static> RpcCore<S, M> {
         JsonRpcResponse::ok(id, res)
     }
 
+    async fn handle_snapshot_list(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .min(100) as usize;
+        match self.snapshot.list_snapshots(limit).await {
+            Ok(snapshots) => JsonRpcResponse::ok(id, json!({ "snapshots": snapshots })),
+            Err(err) => JsonRpcResponse::from_ferrun_err(id, err),
+        }
+    }
+
+    async fn handle_snapshot_diff(&self, id: Value, params: Value) -> JsonRpcResponse {
+        let snapshot_id = match params.get("snapshot_id").and_then(Value::as_str) {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => return JsonRpcResponse::err(id, -32602, "missing snapshot_id", None),
+        };
+        match self.snapshot.diff_since(&snapshot_id).await {
+            Ok(diff) => JsonRpcResponse::ok(id, json!({ "snapshot_id": snapshot_id, "diff": diff })),
+            Err(err) => JsonRpcResponse::from_ferrun_err(id, err),
+        }
+    }
+
     async fn handle_snapshot_rollback(&self, id: Value, params: Value) -> JsonRpcResponse {
         let snapshot_id = match params.get("snapshot_id").and_then(Value::as_str) {
             Some(v) if !v.is_empty() => v.to_string(),
@@ -1084,7 +1117,7 @@ where
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use ferrun_core::{SandboxDiffResult, SandboxExecResult, SnapshotInfo};
+    use ferrun_core::{SandboxDiffResult, SandboxExecResult, SnapshotInfo, SnapshotSummary};
 
     struct MockSandbox;
     #[async_trait]
@@ -1115,11 +1148,23 @@ mod tests {
                 diff_summary: Some("mock snapshot".into()),
             })
         }
+        async fn list_snapshots(&self, _limit: usize) -> Result<Vec<SnapshotSummary>, FerrunError> {
+            Ok(vec![SnapshotSummary {
+                snapshot_id: "snap-mock".into(),
+                task_id: "task-mock".into(),
+                message: "mock snapshot".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                large_files_count: 0,
+            }])
+        }
         async fn diff_since(&self, _snapshot_id: &str) -> Result<String, FerrunError> {
             Ok("mock diff".into())
         }
         async fn rollback(&self, _snapshot_id: &str) -> Result<u64, FerrunError> {
             Ok(2)
+        }
+        async fn prune_snapshots(&self, _retention_days: u32, _max_keep: usize) -> Result<u64, FerrunError> {
+            Ok(0)
         }
     }
 

@@ -4,10 +4,12 @@
 //! `open_source` + `closed_source` model diversity, compares canonical `params_hash`,
 //! and emits `Verified`, `Diverged` (-32005), or `QuorumFailed` (-32006).
 
+#![allow(dead_code)]
+
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use ferrun_core::{ConsensusMeta, ConsensusStatus, FerrunError, ModelFamily};
+use crate::{ConsensusMeta, ConsensusStatus, FerrunError, ModelFamily};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -238,7 +240,7 @@ mod tests {
     fn test_config() -> ConsensusConfig {
         ConsensusConfig {
             enabled: true,
-            trigger_on_risk_levels: vec![ferrun_core::RiskLevel::L2],
+            trigger_on_risk_levels: vec![crate::RiskLevel::L2],
             allow_manual_verify_flag: true,
             quorum_size: 2,
             max_agents: 3,

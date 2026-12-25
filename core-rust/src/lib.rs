@@ -1,5 +1,8 @@
-//! Shared traits, DTOs, and error codes for `ferrun-core` (Wave 0 Contract).
-//! Only Agent-0 may modify this file; Agent-1 and Agent-2 implement against these traits.
+//! Shared traits, DTOs, error codes, and reusable core modules for `ferrun-core`.
+
+pub mod audit;
+pub mod policy;
+pub mod snapshot;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -97,6 +100,15 @@ pub struct SnapshotInfo {
     pub diff_summary: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub snapshot_id: String,
+    pub task_id: String,
+    pub message: String,
+    pub created_at: String,
+    pub large_files_count: usize,
+}
+
 #[derive(Debug, Error)]
 pub enum FerrunError {
     #[error("POLICY_DENIED: {0}")]
@@ -141,6 +153,8 @@ pub trait SandboxRunner: Send + Sync {
 #[async_trait]
 pub trait SnapshotManager: Send + Sync {
     async fn create_snapshot(&self, task_id: &str, message: &str) -> Result<SnapshotInfo, FerrunError>;
+    async fn list_snapshots(&self, limit: usize) -> Result<Vec<SnapshotSummary>, FerrunError>;
     async fn diff_since(&self, snapshot_id: &str) -> Result<String, FerrunError>;
     async fn rollback(&self, snapshot_id: &str) -> Result<u64, FerrunError>;
+    async fn prune_snapshots(&self, retention_days: u32, max_keep: usize) -> Result<u64, FerrunError>;
 }

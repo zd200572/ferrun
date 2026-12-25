@@ -4,14 +4,13 @@
 //! Git-Shadow snapshot engine, and serves dual isolated RPC sockets (`brain.sock`
 //! and `ui.sock`).
 
-mod audit;
-mod policy;
 mod rpc;
 mod sandbox;
-mod snapshot;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use ferrun_core::{audit, policy, snapshot};
 
 use audit::AuditLogger;
 use policy::{PolicyConfig, PolicyEngine};
@@ -65,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.expand_tilde(&config.snapshot.large_file_backup_dir),
         ),
         max_tracked_file_bytes: config.snapshot.max_tracked_file_mb * 1024 * 1024,
+        retention_days: config.snapshot.retention_days,
     })?);
 
     let hmac_secret = Uuid::new_v4().as_bytes().to_vec();

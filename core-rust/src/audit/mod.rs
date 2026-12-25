@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use ferrun_core::{ConsensusStatus, FerrunError, RiskLevel};
+use crate::{ConsensusStatus, FerrunError, RiskLevel};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,6 +37,7 @@ impl AuditLogger {
         Self::init(conn)
     }
 
+    #[allow(dead_code)]
     pub fn in_memory() -> Result<Self, FerrunError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| FerrunError::Internal(format!("failed to open in-memory sqlite: {e}")))?;
@@ -65,6 +66,7 @@ impl AuditLogger {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         task_id: &str,

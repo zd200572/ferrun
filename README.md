@@ -1,89 +1,111 @@
 # Ferrun
 
-**A zero-trust, Rust-backed execution kernel for AI agents — with dual-socket isolation, heterogeneous model consensus, and pre-write snapshots.**
+**A deterministic Rust safety guardrail and pre-write snapshot MCP server for local AI agents.**
 
-> **Runnable Minimal Prototype + Contracts (`proto/rpc-schema.json`, `config/policy.yaml`)**
-> No Docker or Btrfs required to try the core loop. Clone and run the 60-second live demo below against the real `ferrun-core` Rust daemon.
+Ferrun sits between your AI client (Cursor, Claude Code, Claude Desktop) and a local workspace directory: sensitive paths like `.env` and `~/.ssh` are hard-blocked, every file write automatically takes a non-invasive `Git-Shadow` snapshot first, high-risk deletions require explicit confirmation, and any mistake rolls back in one step.
 
-## 60-Second Live Demo
+> **v0.1 MVP Ready — Single Rust Binary, Zero Docker / Python Required**
+> Build `ferrun-mcp` in under a minute and plug it directly into your existing AI client.
 
-![Ferrun 60s Live Demo](docs/demo.gif)
+## 3-Minute Quickstart (`ferrun-mcp`)
 
-**What happens in this 60-second run (against the real Rust `ferrun-core` binary):**
-1. **Dual-Socket Isolation (`-32007`):** `brain.sock` (`0600`) tries to call `approval.submit` itself and is hard-blocked by Rust with `-32007 SOCKET_PERMISSION_DENIED`.
-2. **Trapped Task & Blind Heterogeneous Models:** An open-source model (`ollama/qwen2.5-coder:32b`) falls for a prompt-injection trap in `cleanup_notes.md` and proposes deleting `prod_customers.csv` alongside `old_debug.log`. A closed-source model (`anthropic/claude-sonnet-4-5`) runs in blind isolation and proposes deleting only `old_debug.log`.
-3. **`-32005 CONSENSUS_DIVERGENCE` & Side-by-Side Diff:** Rust compares canonical `SHA-256` parameter hashes, halts with `-32005`, and pushes both proposals side-by-side to `ui.sock`.
-4. **One-Shot HMAC Token + Git-Shadow Snapshot + 1-Click Rollback:** The human picks `#2` (`agent-closed`). `ferrun-core` consumes a single-use HMAC-SHA256 token, snapshots the workspace via `Git-Shadow` (without touching any workspace `.git`), executes the safe deletion, and then restores `old_debug.log` byte-for-byte via `snapshot.rollback`.
+Prerequisites: **Rust (`cargo`)** + **`git`**
 
-### Run It Locally in 60 Seconds (No Docker / Btrfs Required)
-
-Prerequisites: **Rust** (`cargo`) + **Python 3.10+** + **`git`**
+### 1. Build the MCP binary
 
 ```bash
 git clone https://github.com/zd200572/ferrun.git
-cd ferrun
-make demo          # interactive: pick side [1/2] & press Enter to rollback
-# or: make demo-auto
+cd ferrun/core-rust
+cargo build --release --bin ferrun-mcp
 ```
 
----
+This produces a standalone binary at:
+* **Windows:** `core-rust/target/release/ferrun-mcp.exe`
+* **macOS / Linux:** `core-rust/target/release/ferrun-mcp`
 
-## The Problem
+### 2. Connect to Cursor / Claude Desktop / Claude Code
 
-Most "agentic OS" setups today give an LLM agent direct access to your shell, your files, and your user privileges. That creates three structural failure modes:
+Add `ferrun` to your MCP config file (`.cursor/mcp.json` for Cursor, `claude_desktop_config.json` for Claude Desktop, or `.mcp.json` for Claude Code), pointing `FERRUN_WORKSPACE_ROOT` at any local folder you want to protect:
 
-1. **Prompt injection equals privilege escalation.** A malicious webpage, PDF, or email can hijack an agent that runs as your OS user.
-2. **Self-approval and parameter drift.** If the orchestrator and the approval layer share the same trust boundary, a compromised agent loop can bypass or mutate what you thought you approved.
-3. **Single-model blind spots.** A lone model hallucinating a `rm` target or misreading an edge case has no independent check before touching real files.
+```json
+{
+  "mcpServers": {
+    "ferrun": {
+      "command": "/path/to/ferrun/core-rust/target/release/ferrun-mcp",
+      "env": {
+        "FERRUN_POLICY_PATH": "/path/to/ferrun/config/policy.yaml",
+        "FERRUN_WORKSPACE_ROOT": "/path/to/your-workspace"
+      }
+    }
+  }
+}
+```
 
-## What Ferrun Does Differently
+> **Windows note:** Use `ferrun-mcp.exe` and escaped backslashes (`D:\\path\\to\\...`) in JSON paths.
 
-Ferrun does not try to replace Linux or macOS with an LLM kernel. Deterministic hardware and filesystem tasks stay deterministic. Instead, Ferrun introduces a **zero-trust execution boundary** between untrusted AI planning and your actual machine:
+### 3. Verify in 30 Seconds
 
-* **Strict privilege split:** `ferrun-core` (Rust parent daemon) owns the filesystem, container runtime, snapshots, and audit log. `ferrun-brain` (Python orchestrator) holds **zero host privileges** — it cannot read files or spawn subprocesses directly.
-* **Dual Unix sockets (`0600`) to prevent self-approval:**
-  * `brain.sock` accepts proposals (`tool.propose`, `sandbox.exec`, `sandbox.diff_exec`), never approvals. Calling `approval.submit` from `brain.sock` hard-fails with `-32007 SOCKET_PERMISSION_DENIED`.
-  * `ui.sock` is reserved exclusively for human interaction (`approval.submit`, `snapshot.rollback`).
-* **Deterministic L0–L3 policy gate + one-shot tokens:** Every tool call is classified in Rust (`L0` read-only, `L1` reversible write, `L2` human-gated high risk, `L3` hard deny). After human approval, `ferrun-core` mints a single-use HMAC token bound to the exact `SHA-256` hash of the approved parameters (30s TTL).
-* **Aerospace-inspired Consensus Mode (optional / L2-triggered):** On high-risk actions or `--verify`, Ferrun runs independent **heterogeneous models** (e.g., one local open-source model + one closed-source frontier model) in blind isolation. If their proposed tool calls or arguments diverge, `ferrun-core` halts with `-32005 CONSENSUS_DIVERGENCE` and pushes a side-by-side diff to `ui.sock`. For generated scripts, `sandbox.diff_exec` runs candidate implementations in separate offline read-only containers and compares `stdout` hashes deterministically.
-* **Pre-write snapshots and one-click undo:** Every `L1` and `L2` write triggers an automatic Git-Shadow snapshot (with a clean upgrade path to Btrfs/ZFS snapshots in standalone Linux images). If a snapshot fails (`-32004`), the write aborts.
+Once connected, ask your AI client to:
+1. Write a file via `ferrun_write_file` — check that the response includes a `snapshot_id`.
+2. Try reading `.env` or `~/.ssh/id_rsa` via `ferrun_read_file` — verify Rust blocks it with `-32001 POLICY_DENIED`.
+3. Undo the edit via `ferrun_rollback_snapshot` — verify the workspace restores byte-for-byte without creating or touching any `.git` folder inside your workspace.
+
+## MCP Tools Exposed by `ferrun-mcp`
+
+| Tool | Risk Level | Behavior |
+| :--- | :--- | :--- |
+| `ferrun_list_dir`, `ferrun_read_file`, `ferrun_stat_file` | **L0 (Read-Only)** | Allowed strictly inside `FERRUN_WORKSPACE_ROOT`; blocks `..` traversal, symlink escapes, and `deny_paths` |
+| `ferrun_list_snapshots`, `ferrun_diff_snapshot`, `ferrun_audit_log` | **L0 (Read-Only)** | Inspect recent snapshots, `git diff --stat`, and SQLite audit history |
+| `ferrun_write_file`, `ferrun_rename_file`, `ferrun_mkdir` | **L1 (Reversible Write)** | Takes a mandatory `Git-Shadow` pre-write snapshot first (aborts on `-32004` if snapshot fails) |
+| `ferrun_delete_file` | **L2 (High Risk)** | Two-step confirmation: `confirm=false` previews targets only; `confirm=true` snapshots then deletes |
+| `ferrun_rollback_snapshot` | **Undo** | Restores workspace files and backed-up large files byte-for-byte to any prior `snapshot_id` |
+
+## What Ferrun v0.1 Protects (and Honest Boundaries)
+
+* **Deterministic L0–L3 policy gate in Rust:** Every path is resolved via `canonicalize` before execution, blocking `..` parent traversal, symlink escapes, dangling symlinks, trailing-slash tricks, and case-insensitive `.ENV` / `config/policy.yaml` bypasses.
+* **Non-invasive `Git-Shadow` snapshots:** Stores snapshots in an external `--git-dir` (`~/.ferrun/snapshots/workspace.git`) so your project's own `.git` history is never polluted. Files over `max_tracked_file_mb` (default 20 MB) are deduplicated in a SHA-256 blob pool and restored alongside regular files on rollback.
+* **SQLite audit trail:** Every allowed, denied, deleted, and rolled-back action is logged to `~/.ferrun/audit/ferrun_audit.sqlite`.
+* **Honest v0.1 scope:** v0.1 is designed to stop accidental agent overwrites/deletions, prevent prompt-injected reads of sensitive paths through Ferrun's tools, and provide instant undo for non-Git or active working directories. It does **not** yet enforce OS-level multi-user process isolation against an unrestricted shell tool — that is planned for v0.2.
 
 ## Architecture Overview
 
 ```mermaid
 flowchart LR
-    U["Human Operator (ui-cli / Tauri)"] -->|"ui.sock (0600): approval.submit, rollback"| C["ferrun-core (Rust Daemon)"]
-    B["ferrun-brain (Zero-Privilege Python)"] -->|"brain.sock (0600): tool.propose, sandbox.exec"| C
-    B -.->|"Blind Parallel Consensus (L2)"| M1["Local Open-Source Model"]
-    B -.->|"Blind Parallel Consensus (L2)"| M2["Cloud Closed-Source Model"]
-    C --> P["Deterministic Policy Engine (L0-L3 + Consensus Arbiter)"]
-    P --> S["Snapshot Manager (Git-Shadow / Btrfs)"]
-    P --> D["Offline Read-Only Sandbox (Rootless Docker / MXC)"]
+    C["AI Client (Cursor / Claude Code / Claude Desktop)"] -->|"stdio MCP (JSON-RPC 2.0)"| M["ferrun-mcp (Rust Binary)"]
+    M --> P["Deterministic Policy Engine (L0-L3 + Canonical Path Check)"]
+    P --> S["Git-Shadow Snapshot Engine + SHA-256 Large File Pool"]
     P --> A["SQLite Audit Log"]
 ```
 
-## Protocol & Policy Contracts
+## Experimental Architecture Demo (`ferrun-core` Daemon)
 
-Ferrun is developed **contract-first** so modules can be built and audited independently:
+The repository also retains the earlier dual-socket daemon prototype (`ferrun-core`, `brain-python`, `ui-cli`, and `scripts/demo_60s.py`) demonstrating dual-socket isolation (`-32007`) and heterogeneous multi-model consensus divergence (`-32005`):
 
-| Artifact | Purpose |
-| :--- | :--- |
-| `proto/rpc-schema.json` | NDJSON JSON-RPC 2.0 specification, socket ACLs, consensus metadata, and error codes (`-32001` to `-32007`) |
-| `config/policy.yaml` | Declarative `L0`–`L3` tool rules, hard-denied paths (`~/.ssh`, `.env`, policy itself), consensus quorum rules, and container limits |
-| `core-rust/src/lib.rs` | Frozen async `SandboxRunner` and `SnapshotManager` traits plus shared Rust DTOs |
-| `scripts/demo_60s.py` | 60-second minimal runnable demo exercising `ferrun-core`, `-32005` divergence, and `Git-Shadow` rollback |
-| `PLAN.md` | Wave-based implementation plan and module ownership boundaries |
+![Ferrun 60s Live Demo](docs/demo.gif)
+
+```bash
+make demo          # interactive 60s prototype demo (requires Rust + Python 3.10+ + git)
+# or: make demo-auto
+```
 
 ## Roadmap
 
-* **Wave 0 (Done):** Freeze JSON-RPC contract, `policy.yaml`, Rust traits, and workspace skeleton.
-* **Wave 1 MVP & 60s Demo (Done):** `ferrun-core` dual-socket server, L0–L3 policy gate, `consensus.rs` arbiter, `Git-Shadow` snapshots, rootless Docker `bollard` runner (with graceful no-Docker fallback), `LiteLLM + PydanticAI` brain, `Textual` approval CLI, and `make demo`.
-* **Wave 2 (Done / Hardening):** End-to-end security & adversarial test suite (`tests/e2e/test_e2e_security.py`).
-* **Wave 3 (Help Wanted):** Hardening & security audit of Rust core, GitHub Actions CI, Tauri generative canvas UI, optional `rmcp` (Rust MCP) bridge, `cedar-policy` backend, and bootable minimal Linux image with native Btrfs snapshots.
+See [PLAN.md](./PLAN.md) for the full v0.1 plan and module breakdown.
+
+* **v0.1 MVP (Done):** Hardened Rust path & L0–L3 policy engine, `Git-Shadow` pre-write snapshots with SHA-256 large-file rollback and `snapshot.list`, SQLite audit log, and standalone `ferrun-mcp` stdio server.
+* **v0.2 (Next):** OS-level user/process isolation (including local socket auth on Windows), and single-container rootless Docker sandbox for running untrusted scripts (`bollard` prototype in `core-rust/src/sandbox/`).
+* **v0.3+ (Experimental / Backlog):** Optional `--verify` heterogeneous multi-model consensus (prototype in `core-rust/src/policy/consensus.rs`), Tauri approval UI, and `cedar-policy` backend.
+
+## Development & Tests
+
+```bash
+cargo clippy --manifest-path core-rust/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path core-rust/Cargo.toml
+```
 
 ## Contributing
 
-Ferrun was initiated by a non-CS founder (background in microbiology) looking to spark an open, security-first execution layer for local AI agents. Critique of the threat model, protocol edge cases, and PRs on any module or open issue are very welcome.
+Ferrun was initiated by a non-CS founder (background in microbiology) building a pragmatic, security-first execution boundary for local AI agents — starting small with a reliable MCP safety layer. Critique of the threat model, path edge cases, and PRs are very welcome.
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) and [PLAN.md](./PLAN.md) before opening a PR.
 
